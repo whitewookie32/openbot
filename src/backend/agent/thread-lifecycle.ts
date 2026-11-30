@@ -158,6 +158,7 @@ const CODEX_DIRECT_ONLY_NAMESPACES = [...visibleDynamicTools("codex").map((names
 const CAPTURE_READ_TIMEOUT_MS = 10_000;
 
 export interface ThreadLifecycleHooks {
+  runtimeAgent?(agent: AgentSummary, context?: { sessionId?: string; turnId?: string }): AgentSummary;
   logRecovery(agentId: string, provider: AgentProvider, outcome: "resumed" | "replaced"): void;
   logReleaseFailure(provider: AgentProvider, error: unknown): void;
   reportMcpDrops(provider: AgentProvider, drops: readonly McpServerDrop[]): void;
@@ -430,10 +431,14 @@ export class ThreadLifecycle {
     const publicThreadId =
       executionThreadId ?? (yield* this.#store.ensureThreadId(agent.id).pipe(toThreadOperationFailed));
     if (executionThreadId) this.#conversation.registerExecutionThread(agent.id, executionThreadId);
-    const { currentAgent, session } = yield* threadStep(() => ({
-      currentAgent: this.#store.list().find((candidate) => candidate.id === agent.id) ?? agent,
-      session: this.#store.database.activeProviderSession(publicThreadId, agent.provider),
-    }));
+    const { currentAgent, session } = yield* threadStep(() => {
+      const saved = this.#store.list().find((candidate) => candidate.id === agent.id) ?? agent;
+      const currentAgent = this.#hooks.runtimeAgent?.(saved) ?? saved;
+      return {
+        currentAgent,
+        session: this.#store.database.activeProviderSession(publicThreadId, currentAgent.provider),
+      };
+    });
     if (session) {
       this.#conversation.bindThread(session.externalSessionId, agent.id, publicThreadId);
       const handoff = yield* Effect.result(
@@ -1399,16 +1404,18 @@ export class ThreadLifecycle {
     agentId: string,
     externalThreadId: string,
   ) {
-    const agent = this.#store.list().find((candidate) => candidate.id === agentId);
-    if (!agent) return;
+    const saved = this.#store.list().find((candidate) => candidate.id === agentId);
+    if (!saved) return;
+    const agent = this.#hooks.runtimeAgent?.(saved, { sessionId: externalThreadId }) ?? saved;
     yield* this.#releaseProviderSession(externalThreadId);
     this.retireProviderSession(agent, externalThreadId);
     this.#hooks.logRecovery(agentId, agent.provider, "replaced");
   }, Effect.uninterruptible).bind(this);
 
   rotatesSession(agentId: string, externalThreadId: string): boolean {
-    const agent = this.#store.list().find((candidate) => candidate.id === agentId);
-    if (!agent) return false;
+    const saved = this.#store.list().find((candidate) => candidate.id === agentId);
+    if (!saved) return false;
+    const agent = this.#hooks.runtimeAgent?.(saved, { sessionId: externalThreadId }) ?? saved;
     const publicThreadId = this.#conversation.publicThreadId(agentId, externalThreadId);
     if (publicThreadId !== agent.threadId && !this.#channelThread(publicThreadId)) return false;
     return (
@@ -1423,8 +1430,9 @@ export class ThreadLifecycle {
     externalThreadId: string,
   ) {
     if (client.provider !== "codex" || this.#conversation.openClientFor(externalThreadId) === client) return true;
-    const agent = this.#store.list().find((candidate) => candidate.id === agentId);
-    if (!agent) return false;
+    const saved = this.#store.list().find((candidate) => candidate.id === agentId);
+    if (!saved) return false;
+    const agent = this.#hooks.runtimeAgent?.(saved, { sessionId: externalThreadId }) ?? saved;
     const publicThreadId = this.#conversation.publicThreadId(agentId, externalThreadId);
     if (!(yield* this.hasCurrentToolsEffect(this.#sessionAgent(agent, publicThreadId), client, externalThreadId)))
       return false;
@@ -1446,8 +1454,9 @@ export class ThreadLifecycle {
     client: AgentClient,
     externalThreadId: string,
   ) {
-    const agent = this.#store.list().find((candidate) => candidate.id === agentId);
-    if (!agent) return null;
+    const saved = this.#store.list().find((candidate) => candidate.id === agentId);
+    if (!saved) return null;
+    const agent = this.#hooks.runtimeAgent?.(saved, { sessionId: externalThreadId }) ?? saved;
     const publicThreadId = this.#conversation.publicThreadId(agentId, externalThreadId);
     if (publicThreadId !== agent.threadId && !this.#channelThread(publicThreadId)) return null;
     const session = this.#store.database.activeProviderSession(publicThreadId, client.provider);

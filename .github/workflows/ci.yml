@@ -630,6 +630,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run test:turn-input
 
+      - name: Run the pre-turn runtime E2E test
+        if: ${{ !cancelled() }}
+        run: bun run test:turn-runtime-routing
+
       - name: Run the zero-filled settings file E2E test
         if: ${{ !cancelled() }}
         run: bun run test:zero-filled-settings
@@ -1070,6 +1074,7 @@ jobs:
             .openbot-build/messaging-telegram-mentions-e2e/
             .openbot-build/messaging-slack-ping-reply-e2e/
             .openbot-build/turn-input-e2e/
+            .openbot-build/turn-runtime-routing-e2e/
             .openbot-build/zero-filled-settings-e2e/
             .openbot-build/provider-update-busy-e2e/
             .openbot-build/provider-update-automatic-e2e/

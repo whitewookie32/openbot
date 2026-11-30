@@ -2222,6 +2222,9 @@ export async function createApplicationServices({
     store,
     mailbox,
     browser,
+    ...(process.env.OPENBOT_TURN_ROUTER_MANIFEST
+      ? { turnRuntimeRouterPath: process.env.OPENBOT_TURN_ROUTER_MANIFEST }
+      : {}),
     usageReportWorkerPath: join(__dirname, "usage-report-worker.js"),
     finishCheck: true,
     cacheExpiryCompaction: () => cacheExpiryCompaction.get().enabled,

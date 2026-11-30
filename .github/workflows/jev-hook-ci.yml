@@ -1,0 +1,109 @@
+name: Jev hook isolated test build
+
+on:
+  push:
+    branches: [jev-hook-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jev-hook-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'whitewookie32/openbot' && github.ref == 'refs/heads/jev-hook-ci'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned tools and dependencies
+        uses: ./.github/actions/setup-bun
+
+      - name: Verify the target architecture and tools
+        run: |
+          test "$(uname -m)" = arm64
+          node -e 'if (Number(process.versions.node.split(".")[0]) !== 24) process.exit(1)'
+          test "$(bun --version)" = 1.4.2
+
+      - name: Check host types
+        run: bun run typecheck:node
+
+      - name: Check the actual turn service
+        run: bun run test:turn-runtime-routing
+
+      - name: Check the actual worker and managed response parsers
+        run: node --import tsx scripts/jev-turn-runtime-e2e.ts "$GITHUB_WORKSPACE/integrations/jev-router/pre-turn-worker.mjs" "$(command -v node)"
+
+      - name: Prepare public native runtimes
+        run: |
+          bun run install:codex-runtime
+          bun run install:claude-runtime
+          bun run install:grok-runtime
+          bun run prepare:remote-desktop-runtime
+          bun run verify:remote-desktop-runtime
+          bun run prepare:cua-driver
+          bun run voice:prepare-runtime
+
+      - name: Build the host in CI
+        run: bun run build
+
+      - name: Assemble an unpackaged host snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/jev-hook-stage"
+          mkdir -p "$stage/project" "$stage/runtime/node" "$stage/reports" .openbot-build/jev-hook-artifact
+          git archive HEAD | tar -xf - -C "$stage/project"
+          find . -name node_modules -prune -print0 | tar --null -T - -cf - | tar -xf - -C "$stage/project"
+          tar -cf - out build resources .openbot-build/voice | tar -xf - -C "$stage/project"
+          node_root="$(node -p 'require("node:path").dirname(require("node:path").dirname(process.execPath))')"
+          test -f "$node_root/LICENSE"
+          cp -R "$node_root/." "$stage/runtime/node/"
+          cp .openbot-build/turn-runtime-routing-e2e/report.json "$stage/reports/service.json"
+          cp .openbot-build/jev-turn-runtime-e2e/report.json "$stage/reports/worker.json"
+          find "$stage" -type f -name '.env*' -delete
+          git rev-parse HEAD > "$stage/SOURCE-COMMIT"
+          node --version > "$stage/NODE-VERSION"
+          bun --version > "$stage/BUN-VERSION"
+          STAGE="$stage" python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ["STAGE"]).resolve()
+          for directory, dirs, files in os.walk(root, followlinks=False):
+              for name in dirs + files:
+                  path = Path(directory) / name
+                  if path.is_symlink() and not path.resolve().is_relative_to(root):
+                      raise SystemExit(f"Artifact has an external symlink: {path.relative_to(root)}")
+          for name in ["project/out/main/start.js", "project/out/renderer/index.html", "project/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron", "project/node_modules/electron-vite/dist/cli.js", "runtime/node/bin/node", "runtime/node/LICENSE"]:
+              if not (root / name).is_file():
+                  raise SystemExit(f"Artifact is missing {name}")
+          PY
+          archive="openbot-jev-unpackaged-macos-arm64-$GITHUB_SHA.tar.gz"
+          tar -czf ".openbot-build/jev-hook-artifact/$archive" -C "$stage" .
+          cd .openbot-build/jev-hook-artifact
+          shasum -a 256 "$archive" > SHA256SUMS.txt
+
+      - name: Upload the unpackaged test host
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: openbot-jev-unpackaged-macos-arm64-${{ github.sha }}
+          path: .openbot-build/jev-hook-artifact/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload synthetic test reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: jev-hook-checks-${{ github.sha }}
+          path: |
+            .openbot-build/turn-runtime-routing-e2e/report.json
+            .openbot-build/jev-turn-runtime-e2e/report.json
+          retention-days: 3
+          if-no-files-found: ignore

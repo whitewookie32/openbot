@@ -1,5 +1,6 @@
 import { agentSteersTurns } from "@openbot/contracts/agent-providers";
 import type {
+  AgentSummary,
   ConversationMessageSender,
   QueueDelivery,
   QueueSnapshot,
@@ -30,6 +31,7 @@ import type { RoutineScheduler } from "./routine-scheduler";
 import { providerForAgent } from "./thread-items";
 
 export interface QueueControlsHooks {
+  runtimeAgent?(agent: AgentSummary): AgentSummary;
   channelAssignment(deliveryId: string): ChannelAssignment | null;
   taskThreadId(deliveryId: string): string | null;
   tagReferences(agentId: string, threadId: string | null): TagReferenceSource;
@@ -248,7 +250,8 @@ export class QueueControls {
     input: SteerQueuedMessageInput,
     busyModeSteer = false,
   ) {
-    const agent = yield* this.#store.existing(input.agentId).pipe(toQueueOperationFailed);
+    const savedAgent = yield* this.#store.existing(input.agentId).pipe(toQueueOperationFailed);
+    const agent = this.#hooks.runtimeAgent?.(savedAgent) ?? savedAgent;
     const { client, session, snapshot, context, turnId, routineTurn, publicThreadId, turnModel } = yield* queueStep(
       () => {
         const client = this.#providers.requireReadyClientForAgent(agent);
@@ -264,7 +267,9 @@ export class QueueControls {
           ? routineSession
           : taskThreadId
             ? this.#store.database.activeProviderSession(taskThreadId, agent.provider)?.externalSessionId
-            : this.#store.activeProviderSession(agent.id)?.externalSessionId;
+            : publicThreadId
+              ? this.#store.database.activeProviderSession(publicThreadId, agent.provider)?.externalSessionId
+              : undefined;
         if (!session || !snapshot.activeTurnId || snapshot.activeTurnId !== input.expectedTurnId)
           throw new Error(sourceText("error.backend.steerTurnChanged"));
         if (this.#hooks.channelAssignment(input.deliveryId))

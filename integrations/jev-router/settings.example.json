@@ -1,0 +1,87 @@
+{
+  "jevRouting": {
+    "enabled": true,
+    "jev": {
+      "model": "jev-latest",
+      "minConfidence": 0.75,
+      "levels": {
+        "low": "Bounded, mechanical or routine work with a clear answer.",
+        "medium": "Standard multi-step work in one area.",
+        "high": "Broad, coupled, ambiguous or high-risk reasoning."
+      }
+    },
+    "provider": {
+      "choose": "agent-current"
+    },
+    "tiers": {
+      "low": {
+        "model": {
+          "byProvider": {
+            "claude": {
+              "newest": {
+                "family": "claude-haiku"
+              }
+            },
+            "codex": {
+              "newest": {
+                "family": "gpt-luna"
+              }
+            }
+          },
+          "otherwise": {
+            "newest": {}
+          }
+        },
+        "effort": "low"
+      },
+      "medium": {
+        "model": {
+          "byProvider": {
+            "claude": {
+              "newest": {
+                "family": "claude-sonnet"
+              }
+            },
+            "codex": {
+              "newest": {
+                "family": "gpt-terra"
+              }
+            }
+          },
+          "otherwise": {
+            "newest": {}
+          }
+        },
+        "effort": "medium"
+      },
+      "high": {
+        "model": {
+          "byProvider": {
+            "claude": {
+              "newest": {
+                "family": "claude-opus"
+              }
+            },
+            "codex": {
+              "newest": {
+                "family": "gpt-sol"
+              }
+            }
+          },
+          "otherwise": {
+            "newest": {}
+          }
+        },
+        "effort": "high"
+      }
+    },
+    "metadata": {
+      "source": "https://models.dev/api.json",
+      "serviceFor": {
+        "claude": "anthropic",
+        "codex": "openai"
+      },
+      "maxAgeMinutes": 10
+    }
+  }
+}

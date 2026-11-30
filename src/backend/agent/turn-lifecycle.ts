@@ -270,6 +270,7 @@ export interface AgentBrowserHost extends AttentionBrowserHost, BrowserUploadTar
 }
 
 export interface TurnHooks {
+  runtimeAgent?(agent: AgentSummary, context?: { sessionId?: string; turnId?: string }): AgentSummary;
   emitFailure?(failure: FailureSignal): void;
   emit(event: AgentEvent): void;
   emitError(code: string, error: unknown, agentId?: string, context?: FailureContext, link?: string): void;
@@ -1342,7 +1343,11 @@ export class TurnLifecycle {
       agentId &&
       ["turn/started", "thread/tokenUsage/updated", "openbot/usage", "model/rerouted"].includes(notification.method)
     ) {
-      const usage = this.#usageSession(agentId, threadId, source);
+      const usageTurnId =
+        notification.method === "turn/started"
+          ? getString(getRecord(params, "turn"), "id")
+          : getString(params, "turnId");
+      const usage = this.#usageSession(agentId, threadId, source, usageTurnId ?? undefined);
       if (usage) {
         try {
           collectProviderUsage(this.#store.database.usage, usage.agent, usage.session, notification.method, params);
@@ -3434,9 +3439,11 @@ export class TurnLifecycle {
     this.#hooks.scheduleDrain(recipientAgentId);
   }, Effect.uninterruptible);
 
-  #usageSession(agentId: string, threadId: string, source: AgentClient) {
-    const agent = this.#store.get(agentId);
-    if (!agent) return undefined;
+  #usageSession(agentId: string, threadId: string, source: AgentClient, turnId?: string) {
+    const saved = this.#store.get(agentId);
+    if (!saved) return undefined;
+    const agent =
+      this.#hooks.runtimeAgent?.(saved, { sessionId: threadId, ...(turnId !== undefined ? { turnId } : {}) }) ?? saved;
     const session =
       this.#store.database
         .listProviderSessions(this.#conversation.publicThreadId(agentId, threadId))
@@ -3457,7 +3464,7 @@ export class TurnLifecycle {
     loads: readonly SkillLoad[],
     source: AgentClient,
   ) {
-    const found = this.#usageSession(agentId, threadId, source);
+    const found = this.#usageSession(agentId, threadId, source, turnId);
     if (!found) return;
     const sizes: (number | null)[] = [];
     for (const load of loads)
@@ -3468,7 +3475,7 @@ export class TurnLifecycle {
           provider: found.session.provider,
         }),
       );
-    const owner = this.#usageSession(agentId, threadId, source);
+    const owner = this.#usageSession(agentId, threadId, source, turnId);
     if (!owner) return;
     const { agent, session } = owner;
     const usage = this.#store.database.usage;

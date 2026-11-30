@@ -4,6 +4,7 @@ import type {
   AgentContextCategoryUsage,
   AgentContextCompactionReason,
   AgentContextState,
+  AgentSummary,
 } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
 import { createOpenBotLogger } from "@openbot/logging";
@@ -73,6 +74,7 @@ const CONTEXT_COMPACTION_RETRY_FACTOR = 5;
 export const USAGE_CHANGE_DELAY_MS = 250;
 
 export interface ContextCompactionOptions {
+  runtimeAgent?(agent: AgentSummary, context?: { sessionId?: string }): AgentSummary;
   timeoutMs?: number | undefined;
   cacheExpiryDelayMs?: number | undefined;
   cacheExpiryEnabled?: (() => boolean) | undefined;
@@ -124,6 +126,7 @@ interface RefusalHold {
 export class ContextCompaction {
   readonly #store: AgentStore;
   readonly #providers: ProviderPort;
+  readonly #runtimeAgent: NonNullable<ContextCompactionOptions["runtimeAgent"]>;
   readonly #emitError: (code: string, error: unknown, agentId?: string, context?: FailureContext) => void;
   readonly #scheduleDrain: (agentId: string) => void;
   readonly #rotateSession: ContextCompactionOptions["rotateSession"];
@@ -160,6 +163,7 @@ export class ContextCompaction {
     this.#graceMs = Math.ceil(this.#timeoutMs / 4);
     this.#store = options.store;
     this.#providers = options.providers;
+    this.#runtimeAgent = options.runtimeAgent ?? ((agent) => agent);
     this.#emitError = options.emitError;
     this.#scheduleDrain = options.scheduleDrain;
     this.#rotateSession = options.rotateSession;
@@ -179,18 +183,21 @@ export class ContextCompaction {
   }
 
   snapshot(): AgentContextState[] {
-    return this.#store.list().flatMap((agent) => {
-      const session = agent.threadId
-        ? this.#store.database.activeProviderSession(agent.threadId, agent.provider)
-        : null;
-      const display = session ? this.#display.get(session.externalSessionId) : null;
-      return display && agent.threadId ? [{ agentId: agent.id, threadId: agent.threadId, ...display }] : [];
-    });
+    return this.#store
+      .list()
+      .map((agent) => this.#runtimeAgent(agent))
+      .flatMap((agent) => {
+        const session = agent.threadId
+          ? this.#store.database.activeProviderSession(agent.threadId, agent.provider)
+          : null;
+        const display = session ? this.#display.get(session.externalSessionId) : null;
+        return display && agent.threadId ? [{ agentId: agent.id, threadId: agent.threadId, ...display }] : [];
+      });
   }
 
   threadSnapshot(threads: Array<{ id: string; threadId: string }>): AgentContextState[] {
     if (this.#display.size === 0) return [];
-    const agents = new Map(this.#store.list().map((agent) => [agent.id, agent]));
+    const agents = new Map(this.#store.list().map((agent) => [agent.id, this.#runtimeAgent(agent)]));
     return threads
       .flatMap(({ id: agentId, threadId }) => {
         const agent = agents.get(agentId);
@@ -465,7 +472,8 @@ export class ContextCompaction {
     turnId: string | null = null,
     reason?: AgentContextCompactionReason,
   ): boolean {
-    const agent = this.#store.list().find((candidate) => candidate.id === agentId);
+    const saved = this.#store.get(agentId);
+    const agent = saved ? this.#runtimeAgent(saved, { sessionId: threadId }) : undefined;
     const client = agent ? this.#providers.clientForAgent(agent) : null;
     if (!agent || !client || !compactsWhenAsked(client, reason)) return false;
     if (client.contextCompaction === "handoff" && !this.#rotatesSession(agentId, threadId)) return false;
@@ -494,7 +502,8 @@ export class ContextCompaction {
     const reservation = this.#compacting.get(threadId);
     if (reservation) reservation.turnId = null;
     const budget = this.#budgets.get(threadId);
-    const agent = this.#store.list().find((candidate) => candidate.id === agentId);
+    const saved = this.#store.get(agentId);
+    const agent = saved ? this.#runtimeAgent(saved, { sessionId: threadId }) : undefined;
     const client = agent ? this.#providers.clientForAgent(agent) : null;
     if (
       budget?.phase !== "requested" ||

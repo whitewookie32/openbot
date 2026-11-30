@@ -134,6 +134,8 @@ that first visit when the account has one.
 
 ## AI conversation context
 
+An optional host turn router sends up to the first 6,000 characters of the queued task text to Jev through the configured Composio connection. The host checks the complete task with its secret redactor first. Text that the redactor changes is not sent for classification. The router also reads public model release metadata from models.dev. Protocol binding fields, provider credentials, attachment bytes, and conversation history are not added to the classifier state. The selected provider then receives the normal conversation context. This router is off unless the host operator configures it for selected agents.
+
 When a provider session is replaced, OpenBot sends a bounded excerpt of the current conversation
 to the selected provider. The agent can request older messages from that same conversation through
 local history tools. Requested text and selected saved work steps are then sent to that provider.

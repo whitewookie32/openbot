@@ -259,9 +259,11 @@ import {
 } from "./agent/image-generation";
 import type { ImageFitter } from "./agent/image-reader";
 import { InstructionsChanges } from "./agent/instructions-changes";
+import { jevTurnRuntime } from "./agent/jev-turn-runtime";
 import type { AgentLibraryFolders } from "./agent/library-folder-tools";
 import { LiveVoice, type LiveVoiceOwner, type LiveVoiceRelayed, type LiveVoiceReply } from "./agent/live-voice";
 import { MailboxSync } from "./agent/mailbox-sync";
+import { evaluateManagedJev } from "./agent/managed-jev";
 import { type GitHubConnectorSource, McpGateway, type TestMcpServerOptions } from "./agent/mcp-gateway";
 import { agentFallbackMcpServers, type MarketplaceAppServer, mcpServersFromGateway } from "./agent/mcp-tools";
 import { MemoryHold } from "./agent/memory-hold";
@@ -281,6 +283,7 @@ import {
   startingModel,
   workflowProvider,
 } from "./agent/model-choice";
+import { listModelsPayload, requireRunnableProvider } from "./agent/model-tools";
 import {
   type AgentFeedback,
   type AgentMessageSteer,
@@ -329,6 +332,7 @@ import { type RuntimeRefreshTiming, ThreadLifecycle } from "./agent/thread-lifec
 import { ToolOperationFailed, toToolOperationFailed } from "./agent/tool-operation";
 import { TurnContext } from "./agent/turn-context";
 import { type AgentBrowserHost, FAILOVER_CAUSES, isStreamingDelta, TurnLifecycle } from "./agent/turn-lifecycle";
+import { type PrepareTurnRuntime, type TurnRuntimeChoice, TurnRuntimeRouting } from "./agent/turn-runtime-routing";
 import { sideSessionUsageObserver, workflowUsageObserver } from "./agent/usage-collection";
 import { toUsageReadFailed, UsageLimitGate, type UsageLimitKey } from "./agent/usage-limit-gate";
 import type { VideoReaderHost } from "./agent/video-reader";
@@ -447,6 +451,8 @@ interface AgentServiceEvents {
 export interface AgentServiceOptions {
   store: AgentStore;
   mailbox: MailboxStore;
+  prepareTurnRuntime?: PrepareTurnRuntime;
+  turnRuntimeRouterPath?: string;
   browser: AgentBrowserHost;
   requestTimeoutMs?: number;
   contextCompactionTimeoutMs?: number;
@@ -619,6 +625,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   readonly #hiddenModels: AgentServiceOptions["hiddenModels"];
   readonly #clearPictureBackground: AgentServiceOptions["clearPictureBackground"];
   readonly #providers: ProviderRuntime;
+  readonly #turnRuntime: TurnRuntimeRouting;
   readonly #providerUseChanges = Semaphore.makeUnsafe(1);
   readonly #endpoints: CustomEndpoints;
   readonly #prepareAgentWorkspace: (agent: AgentSummary) => Effect.Effect<void, AgentLifecycleFailed>;
@@ -718,6 +725,51 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         refreshAllAgentRuntimes: (timing) => this.#threads.refreshAllAgentRuntimes(timing),
       },
     });
+    this.#turnRuntime = new TurnRuntimeRouting(
+      options.prepareTurnRuntime ??
+        (options.turnRuntimeRouterPath
+          ? jevTurnRuntime(options.turnRuntimeRouterPath, {
+              listModels: (_agentId, args) =>
+                listModelsPayload(
+                  this.listModels(),
+                  this.preferredProvider(),
+                  (provider) => this.getStatus().providers?.find((row) => row.id === provider)?.accounts,
+                  this.getStatus().providers ?? [],
+                  {
+                    ...args,
+                    hiddenModels: (provider) => this.#hiddenModels?.(provider),
+                    inUse: this.#store.list().map(({ provider, model }) => ({ provider, model })),
+                    customEndpoints: credentials.customProviders().map((endpoint) => ({
+                      id: endpoint.id,
+                      name: endpoint.name,
+                      provider: endpoint.harness ?? DEFAULT_CUSTOM_PROVIDER_HARNESS,
+                      loading: this.#endpoints.waits(endpoint.harness ?? DEFAULT_CUSTOM_PROVIDER_HARNESS, endpoint.id),
+                    })),
+                  },
+                ),
+              composio: (agentId, args) =>
+                evaluateManagedJev(agentId, args, {
+                  servers: (id) => this.enabledMcpServers(id),
+                  call: (config, name, input) => this.#mcp.callTool(config, name, input),
+                }),
+              metadata: () =>
+                Effect.tryPromise({
+                  try: async (signal) => {
+                    const response = await fetch("https://models.dev/api.json", { signal, cache: "no-store" });
+                    if (!response.ok) throw new Error("release-metadata-unavailable");
+                    return response.json();
+                  },
+                  catch: () =>
+                    new AgentLifecycleFailed({
+                      operation: "read routing metadata",
+                      cause: new Error(sourceText("error.agent.modelUnavailable")),
+                    }),
+                }),
+              validateChoice: (agent, choice) => this.#validateTurnRuntime(agent, choice),
+              redact: (text) => this.#mcp.redactForAgent(text),
+            })
+          : undefined),
+    );
     this.#mediaCatalog = new WorkflowMediaCatalogCache({
       signIn: (provider) => this.#mediaSignIn(provider),
       warn: (message, details) => logger.warn(message, details),
@@ -1275,6 +1327,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       },
     });
     this.#compaction = new ContextCompaction({
+      runtimeAgent: (agent, context) => this.#turnRuntime.runtimeAgent(agent, context),
       timeoutMs: options.contextCompactionTimeoutMs,
       cacheExpiryDelayMs: options.cacheExpiryCompactionDelayMs,
       cacheExpiryEnabled: options.cacheExpiryCompaction,
@@ -1492,6 +1545,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       hooks: {
         logRecovery: (agentId, provider, outcome) =>
           logger.warn("Recovered an unavailable provider session.", { agentId, provider, outcome }),
+        runtimeAgent: (agent, context) => this.#turnRuntime.runtimeAgent(agent, context),
         logReleaseFailure: (provider, error) =>
           logger.warn("Could not close a replaced provider session.", { provider, error }),
         reportMcpDrops: (provider, drops) => this.#mcp.reportDrops(provider, drops),
@@ -1903,7 +1957,9 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       usageLimits: this.#usageLimits,
       planContinuation: this.#planContinuation,
       tasks: this.#tasks,
+      turnRuntime: this.#turnRuntime,
       hooks: {
+        validateRuntime: (agent) => this.#validateTurnRuntime(this.#store.get(agent.id) ?? agent, agent),
         emitError: (code, error, agentId) => this.#emitError(code, error, agentId),
         redactMcp: (text) => this.#mcp.redact(text),
         tagReferences: (agentId, threadId) => this.#tagReferences(agentId, threadId),
@@ -2025,6 +2081,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       drain: this.#drain,
       routines: this.#routines,
       hooks: {
+        runtimeAgent: (agent) => this.#turnRuntime.runtimeAgent(agent),
         channelAssignment: (deliveryId) => this.channels.store.assignmentForDelivery(deliveryId),
         taskThreadId: (deliveryId) => {
           if (this.#tasks.deliveryTaskGone(deliveryId)) throw new Error(sourceText("error.backend.threadNotFound"));
@@ -2052,6 +2109,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       usageLimits: this.#usageLimits,
       planContinuation: this.#planContinuation,
       hooks: {
+        runtimeAgent: (agent, context) => this.#turnRuntime.runtimeAgent(agent, context),
         emitFailure: (failure) => this.emit("failure", failure),
         emit: (event) => this.#emit(event),
         emitError: (code, error, agentId, context, link) => this.#emitError(code, error, agentId, context, link),
@@ -2069,10 +2127,11 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         emitToolUsage: (usage) => this.emit("toolUsage", usage),
         turnModel: (agentId, turnId) => this.#drain.modelForTurn(agentId, turnId),
         mayFailOver: (agentId) => this.#mayFailOver(agentId),
-        backupReadyAt: (agentId) => this.#backupReadyAt(agentId),
-        backupsAtLimit: (agentId) => this.#backupsAtLimit(agentId),
-        poolHasOtherAccount: (agentId) => this.#poolHasOtherAccount(agentId),
-        mayContinueOnBackup: (agentId) => this.#mayContinueStoppedWork(agentId),
+        backupReadyAt: (agentId) => (this.#turnRuntime.enabledFor(agentId) ? null : this.#backupReadyAt(agentId)),
+        backupsAtLimit: (agentId) => !this.#turnRuntime.enabledFor(agentId) && this.#backupsAtLimit(agentId),
+        poolHasOtherAccount: (agentId) => !this.#turnRuntime.enabledFor(agentId) && this.#poolHasOtherAccount(agentId),
+        mayContinueOnBackup: (agentId) =>
+          !this.#turnRuntime.enabledFor(agentId) && this.#mayContinueStoppedWork(agentId),
         requeueChannelDelivery: (deliveryId, continueWork) => this.#requeueChannelDelivery(deliveryId, continueWork),
         keepChannelDelivery: (deliveryId) => this.channels.keepForRetry(deliveryId),
         quietRoutineDelivery: (deliveryId) => this.#routines.quietRunForDelivery(deliveryId),
@@ -3030,6 +3089,28 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   listModels(): AgentModelOption[] {
     return this.#endpoints.available();
+  }
+
+  #validateTurnRuntime(agent: AgentSummary, choice: TurnRuntimeChoice): void {
+    const model = this.#agentModels(choice).find(
+      (entry) => entry.provider === choice.provider && entry.id === choice.model,
+    );
+    if (
+      !model?.supportedReasoningEfforts.includes(choice.reasoningEffort) ||
+      (this.#hiddenModels?.(choice.provider)?.has(choice.model) &&
+        (agent.provider !== choice.provider || agent.model !== choice.model)) ||
+      (workspaceAccessEnforced(agent) && workspaceOnlyUnavailable(choice.provider))
+    )
+      throw new Error(sourceText("error.agent.modelUnavailable"));
+    requireRunnableProvider(model, this.getStatus().providers ?? []);
+    const accountId = choice.providerAccountId ?? DEFAULT_PROVIDER_ACCOUNT_ID;
+    const accounts = this.getStatus().providers?.find((row) => row.id === choice.provider)?.accounts;
+    if (
+      accounts
+        ? !accounts.some((account) => account.id === accountId && account.state === "connected")
+        : accountId !== DEFAULT_PROVIDER_ACCOUNT_ID
+    )
+      throw new Error(sourceText("error.agent.modelUnavailable"));
   }
 
   #agentModels(agent: { provider: AgentProvider; providerAccountId?: string | undefined }): AgentModelOption[] {
@@ -4426,6 +4507,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   }, Effect.uninterruptible);
 
   #usageLimitMove(agentId: string): { input: UpdateAgentInput; move: ModelMove | null } | null {
+    if (this.#turnRuntime.enabledFor(agentId)) return null;
     const agent = this.#store.get(agentId);
     if (!agent) return null;
     const pooled =
@@ -4529,6 +4611,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   }
 
   #mayFailOver(agentId: string): boolean {
+    if (this.#turnRuntime.enabledFor(agentId)) return false;
     return this.#usageLimitBackup(agentId) !== undefined || this.#poolBackup(agentId);
   }
 
@@ -5507,6 +5590,9 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     } = {},
   ) {
     this.#stopping = false;
+    yield* this.#turnRuntime
+      .initialize()
+      .pipe(Effect.mapError((cause) => new AgentLifecycleFailed({ operation: "initialize turn routing", cause })));
     yield* this.#store
       .initialize()
       .pipe(
@@ -6226,7 +6312,11 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     return (
       this.#profileClients.usesProvider(provider) ||
       this.#drain.hasStartingDeliveries(provider) ||
-      this.#store.list().some((agent) => providerForAgent(agent) === provider && this.#runsTurn(agent.id))
+      this.#store
+        .list()
+        .some(
+          (agent) => providerForAgent(this.#turnRuntime.runtimeAgent(agent)) === provider && this.#runsTurn(agent.id),
+        )
     );
   }
 
@@ -6238,14 +6328,18 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         .some(
           (agent) =>
             agent.id !== agentId &&
-            providerForAgent(agent) === provider &&
+            providerForAgent(this.#turnRuntime.runtimeAgent(agent)) === provider &&
             (this.#runsTurn(agent.id) || this.#mailbox.startingDeliveriesForAgent(agent.id).length > 0),
         )
     );
   }
 
   #runsTurn(agentId: string): boolean {
-    return this.#conversation.anyWorkingSnapshot(agentId) != null || !this.#compaction.mayDrain(agentId);
+    return (
+      this.#turnRuntime.has(agentId) ||
+      this.#conversation.anyWorkingSnapshot(agentId) != null ||
+      !this.#compaction.mayDrain(agentId)
+    );
   }
 
   #sharedProcessesToRelease(agentId: string): AgentProvider[] {
@@ -6288,6 +6382,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   readonly stop = Effect.fn("AgentService.stop")(function* (this: AgentService) {
     this.#stopping = true;
+    for (const agent of this.#store.list()) this.#turnRuntime.cancel(agent.id);
     yield* this.#memoryReview.dispose();
     const channelStop = yield* Effect.forkChild(
       this.channels
@@ -7068,13 +7163,12 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   }
 
   cancelQueuedMessage(agentId: string, deliveryId: string): Effect.Effect<void, AgentLifecycleFailed> {
-    return this.#queue
-      .cancel(agentId, deliveryId)
-      .pipe(
-        Effect.mapError(
-          (failure) => new AgentLifecycleFailed({ operation: "cancelQueuedMessage", cause: failure.cause }),
-        ),
-      );
+    return this.#queue.cancel(agentId, deliveryId).pipe(
+      Effect.tap(() => Effect.sync(() => this.#turnRuntime.cancel(agentId, deliveryId))),
+      Effect.mapError(
+        (failure) => new AgentLifecycleFailed({ operation: "cancelQueuedMessage", cause: failure.cause }),
+      ),
+    );
   }
 
   #requeueChannelDelivery(deliveryId: string, continueWork = false): Effect.Effect<boolean> {
@@ -7226,20 +7320,21 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         ),
       );
     const provider = providerForAgent(agent);
-    yield* this.#providers.ensureProvider(provider).pipe(
-      Effect.catchIf(
-        (failure) =>
-          this.#providers.signInRecheckPending(provider) &&
-          this.#providers.signInRequired(provider) &&
-          failure.cause instanceof Error &&
-          failure.cause.message ===
-            this.#providers.status().providers?.find((status) => status.id === provider)?.message,
-        () => Effect.void,
-      ),
-      Effect.mapError(
-        (failure) => new AgentLifecycleFailed({ operation: "ensure message provider", cause: failure.cause }),
-      ),
-    );
+    if (!this.#turnRuntime.enabledFor(agent.id))
+      yield* this.#providers.ensureProvider(provider).pipe(
+        Effect.catchIf(
+          (failure) =>
+            this.#providers.signInRecheckPending(provider) &&
+            this.#providers.signInRequired(provider) &&
+            failure.cause instanceof Error &&
+            failure.cause.message ===
+              this.#providers.status().providers?.find((status) => status.id === provider)?.message,
+          () => Effect.void,
+        ),
+        Effect.mapError(
+          (failure) => new AgentLifecycleFailed({ operation: "ensure message provider", cause: failure.cause }),
+        ),
+      );
     yield* lifecycleStep("validate message recipient", validateRecipient);
     const taskId = input.taskId;
     const task = taskId
@@ -7359,7 +7454,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   readonly #steerWhenBusy = Effect.fn("AgentService.steerWhenBusy")(function* (
     this: AgentService,
-    agent: AgentSummary,
+    savedAgent: AgentSummary,
     task: Pick<AgentThreadRecord, "taskId" | "threadId"> | null,
     snapshot: ConversationSnapshot,
     deliveryId: string,
@@ -7367,6 +7462,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     wait: boolean,
     afterSteer: Effect.Effect<void> = Effect.void,
   ): Effect.fn.Return<AgentMessageSteer> {
+    const agent = this.#turnRuntime.runtimeAgent(savedAgent);
     const notSteered = <Reason extends AgentMessageSteer>(reason: Reason) => afterSteer.pipe(Effect.as(reason));
     const steerTurnId = this.#turnToSteer(agent.id, task?.taskId ?? null, snapshot);
     const steers = (agent.busyMessageMode ?? this.#busyMessageMode()) === "steer";
@@ -7649,13 +7745,47 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   interrupt(agentId: string, turnId: string, executionThreadId?: string): Effect.Effect<void, AgentLifecycleFailed> {
     return Effect.suspend(() => {
-      if (!executionThreadId) this.#stoppedTurns.set(agentId, turnId);
-      const taskId = executionThreadId ? this.#tasks.taskForThread(executionThreadId) : null;
-      const endContinuation =
-        executionThreadId && taskId === null ? Effect.void : this.#drain.endPlanContinuation(agentId, taskId);
-      const stop = this.#interruptTurn(agentId, turnId, executionThreadId);
-      return endContinuation.pipe(
-        Effect.andThen(executionThreadId ? stop : this.#steerAfterFailedStop(agentId, null, turnId, stop)),
+      let preparingIds: readonly string[] = [];
+      return lifecycleStep("cancel preparing turn", () =>
+        this.#turnRuntime.cancel(agentId, turnId, (ids) => {
+          preparingIds = ids;
+          for (const id of ids) {
+            if (this.#mailbox.getDelivery(id)?.delivery.status === "queued") this.#mailbox.cancelNow(agentId, id);
+          }
+        }),
+      ).pipe(
+        Effect.flatMap((cancelled) => {
+          if (cancelled)
+            return Effect.forEach(
+              preparingIds,
+              (id) => {
+                const delivery = this.#mailbox.getDelivery(id)?.delivery;
+                return delivery?.status === "starting"
+                  ? this.#mailbox
+                      .markTerminal(id, "interrupted", null)
+                      .pipe(
+                        Effect.mapError(
+                          (cause) => new AgentLifecycleFailed({ operation: "cancel preparing turn", cause }),
+                        ),
+                      )
+                  : Effect.void;
+              },
+              { discard: true },
+            ).pipe(Effect.tap(() => Effect.sync(() => this.#mailboxSync.emitQueue(agentId))));
+          if (this.#turnRuntime.dispatching(agentId) && this.#turnRuntime.deliveryIds(agentId).includes(turnId))
+            return this.#turnRuntime.waitForTurn(agentId).pipe(
+              Effect.mapError((cause) => new AgentLifecycleFailed({ operation: "stop dispatching turn", cause })),
+              Effect.flatMap((startedTurnId) => this.interrupt(agentId, startedTurnId, executionThreadId)),
+            );
+          if (!executionThreadId) this.#stoppedTurns.set(agentId, turnId);
+          const taskId = executionThreadId ? this.#tasks.taskForThread(executionThreadId) : null;
+          const endContinuation =
+            executionThreadId && taskId === null ? Effect.void : this.#drain.endPlanContinuation(agentId, taskId);
+          const stop = this.#interruptTurn(agentId, turnId, executionThreadId);
+          return endContinuation.pipe(
+            Effect.andThen(executionThreadId ? stop : this.#steerAfterFailedStop(agentId, null, turnId, stop)),
+          );
+        }),
       );
     }).pipe(Effect.asVoid);
   }
@@ -7667,13 +7797,14 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     executionThreadId?: string,
     mayStop?: () => boolean,
   ) {
-    const agent = yield* this.#store
+    const original = yield* this.#store
       .existing(agentId)
       .pipe(
         Effect.mapError(
           (failure) => new AgentLifecycleFailed({ operation: "load interrupted agent", cause: failure.cause }),
         ),
       );
+    const agent = this.#turnRuntime.runtimeAgent(original, { turnId });
     const children = executionThreadId || mayStop ? [] : this.#turn.workingCodexChildren(agentId, turnId);
     if (children.length > 0 && this.#turn.turnStartedAt(turnId) === null) {
       const exits = yield* Effect.forEach(
@@ -7712,8 +7843,9 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         }
       }
     }
+    const routed = this.#turnRuntime.current(agentId);
     const client = yield* lifecycleStep("find interrupt provider", () =>
-      this.#providers.requireReadyClientForAgent(agent),
+      routed?.turnId === turnId && routed.client ? routed.client : this.#providers.requireReadyClientForAgent(agent),
     );
     const snapshot = [...this.#conversation.activeSnapshots()].find(
       ([id, snapshot]) => id === agentId && snapshot.activeTurnId === turnId,
@@ -7721,7 +7853,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     if (mayStop && (!snapshot || !mayStop())) return false;
     if (!executionThreadId && !snapshot) return false;
     const targetThreadId = executionThreadId ?? snapshot?.threadId;
-    const session = this.#runningSession(agent, targetThreadId);
+    const session = routed?.turnId === turnId ? routed.sessionId : this.#runningSession(agent, targetThreadId);
     if (!session) return false;
     this.#images.interrupt(agentId, session, turnId);
     const response = yield* client
@@ -7964,6 +8096,9 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   });
 
   #emit(event: AgentEvent, memberId?: string): void {
+    if (event.type === "turn-started" && this.#turnRuntime.current(event.agentId))
+      this.#turnRuntime.bindTurn(event.agentId, event.turnId);
+    if (event.type === "turn-completed") this.#turnRuntime.release(event.agentId, event.turnId);
     recordAgentRestartActivity(event);
     if (event.type === "usage-changed") for (const provider of AGENT_PROVIDERS) this.#refreshPoolInUse(provider);
     this.#liveVoice?.observe(event);
